@@ -2,6 +2,8 @@ import argparse
 import os
 import random
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import requests
 
@@ -12,42 +14,179 @@ GATEWAY_URL = "https://i.weread.qq.com/api/agent/gateway"
 # 可用环境变量 WEREAD_SKILL_VERSION 覆盖，便于不改代码先跟进新版。
 SKILL_VERSION = os.environ.get("WEREAD_SKILL_VERSION", "1.0.6")
 
+# 微信读书没有公布固定请求频率；使用保守的顺序调用间隔，并支持环境变量调节。
+GATEWAY_REQUEST_INTERVAL_SECONDS = float(
+    os.environ.get("WEREAD_REQUEST_INTERVAL_SECONDS", "3"))
+GATEWAY_MAX_ATTEMPTS = int(os.environ.get("WEREAD_MAX_ATTEMPTS", "5"))
+RATE_LIMIT_INITIAL_BACKOFF_SECONDS = float(
+    os.environ.get("WEREAD_RATE_LIMIT_BACKOFF_SECONDS", "60"))
+RATE_LIMIT_MAX_BACKOFF_SECONDS = float(
+    os.environ.get("WEREAD_RATE_LIMIT_MAX_BACKOFF_SECONDS", "900"))
+TRANSIENT_INITIAL_BACKOFF_SECONDS = 5
+TRANSIENT_MAX_BACKOFF_SECONDS = 60
+_last_gateway_request_at = None
+
 # Discord embed 的 description 上限是 4096 字符
 MAX_MEMO_CHARS = 600
 MAX_MESSAGE_CHARS = 3800
 
 
+def _pace_gateway_request():
+    """在连续的微信读书 API 请求之间保持最小间隔。"""
+    global _last_gateway_request_at
+    now = time.monotonic()
+    if _last_gateway_request_at is not None:
+        elapsed = now - _last_gateway_request_at
+        remaining = GATEWAY_REQUEST_INTERVAL_SECONDS - elapsed
+        if remaining > 0:
+            time.sleep(remaining)
+            now = time.monotonic()
+    _last_gateway_request_at = now
+
+
+def _is_rate_limited(status_code, data, response_text=""):
+    """识别 HTTP 429 及微信读书网关的 -2014 限流错误。"""
+    if status_code == 429:
+        return True
+    markers = (
+        "请求频率超限", "频率超限", "频率限制", "请求过于频繁",
+        "rate limit", "too many requests")
+
+    if isinstance(data, dict):
+        if str(data.get("errcode", "")) == "-2014":
+            return True
+        error_messages = [
+            data.get("errmsg"), data.get("error_message"), data.get("message")]
+        error = data.get("error")
+        if isinstance(error, str):
+            error_messages.append(error)
+        elif isinstance(error, dict):
+            error_messages.append(error.get("message"))
+        return any(
+            isinstance(message, str)
+            and any(marker in message.lower() for marker in markers)
+            for message in error_messages
+        )
+
+    # JSON 已成功解析时不扫描整个正文，避免书名/划线里的关键词被误判。
+    # data=None 表示 JSON 解析失败；此时才允许对网关返回的纯文本做关键词匹配。
+    if data is None:
+        text = response_text.lower()
+        return any(marker in text for marker in markers)
+    return False
+
+
+def _retry_after_seconds(response):
+    """读取 Retry-After 秒数或 HTTP 日期；没有有效提示时返回 0。"""
+    value = response.headers.get("Retry-After")
+    if not value:
+        return 0
+    try:
+        return max(0, float(value))
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+
 def call_gateway(api_key, api_name, **params):
-    """调用微信读书 Agent API 网关"""
+    """调用微信读书 Agent API 网关，限流时指数退避后重试。"""
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
     body = {"api_name": api_name, "skill_version": SKILL_VERSION, **params}
-    for attempt in range(1, 4):
+    last_error = "未知错误"
+
+    for attempt in range(1, GATEWAY_MAX_ATTEMPTS + 1):
+        _pace_gateway_request()
         try:
             r = requests.post(GATEWAY_URL, json=body, headers=headers, timeout=30)
-            if r.ok:
-                data = r.json()
-                if data.get("upgrade_info"):
-                    raise RuntimeError(
-                        f"微信读书 skill 需要升级：{data['upgrade_info']}")
-                # 成功响应可能不带 errcode 字段（数据平铺在顶层），缺省按 0 处理
-                if data.get("errcode", 0) == 0:
-                    return data
-                error = f"errcode {data.get('errcode')}：{data.get('errmsg') or str(data)[:200]}"
-            elif r.status_code == 401:
+            if r.status_code == 401:
                 # 鉴权失败重试也不会成功，直接报配置错误
                 raise RuntimeError(
                     f"微信读书 API 鉴权失败（{r.text[:200]}），请检查 API Key 是否正确。")
+
+            try:
+                data = r.json()
+            except ValueError:
+                data = None
+
+            rate_limited = _is_rate_limited(r.status_code, data, r.text)
+            if rate_limited:
+                # 先按错误内容判断限流，即使网关以 HTTP 200 或非 JSON 返回提示。
+                last_error = f"HTTP {r.status_code}：{r.text[:200]}"
+                retryable = True
+                retry_after = _retry_after_seconds(r)
+            elif r.ok:
+                has_payload = isinstance(data, dict) and any(
+                    key not in {"message", "errmsg"} for key in data)
+                if not isinstance(data, dict) or not data or (
+                        "errcode" not in data and not has_payload):
+                    last_error = (
+                        f"HTTP {r.status_code}：响应不是有效的 API JSON 对象 "
+                        f"（{r.text[:200]}）")
+                    # 例如代理/网关偶发返回 HTML；按暂时性错误退避，不误报成功。
+                    retryable = True
+                    retry_after = 0
+                elif data.get("upgrade_info"):
+                    raise RuntimeError(
+                        f"微信读书 skill 需要升级：{data['upgrade_info']}")
+                # 成功响应可能不带 errcode 字段（数据平铺在顶层），缺省按 0 处理
+                elif data.get("errcode", 0) == 0:
+                    return data
+                else:
+                    last_error = (
+                        f"errcode {data.get('errcode')}："
+                        f"{data.get('errmsg') or str(data)[:200]}")
+                    retryable = False
+                    retry_after = 0
             else:
-                error = f"HTTP {r.status_code}：{r.text[:200]}"
+                last_error = f"HTTP {r.status_code}：{r.text[:200]}"
+                # 重试网络超时类客户端错误及所有 5xx；其他状态码快速失败。
+                retryable = (
+                    r.status_code in (408, 425)
+                    or 500 <= r.status_code < 600)
+                retry_after = 0
+
+            if not retryable:
+                raise RuntimeError(f"调用 {api_name} 失败，不重试：{last_error}")
         except requests.RequestException as err:
-            error = str(err)
-        print(f"调用 {api_name} 失败（第 {attempt} 次）：{error}")
-        if attempt < 3:
-            time.sleep(5)
-    raise RuntimeError(f"调用 {api_name} 连续 3 次失败，已放弃。")
+            last_error = str(err)
+            rate_limited = False
+            retry_after = 0
+        except RuntimeError:
+            raise
+
+        print(f"调用 {api_name} 失败（第 {attempt}/{GATEWAY_MAX_ATTEMPTS} 次）：{last_error}")
+        if attempt >= GATEWAY_MAX_ATTEMPTS:
+            break
+
+        if rate_limited:
+            exponential = min(
+                RATE_LIMIT_INITIAL_BACKOFF_SECONDS * (2 ** (attempt - 1)),
+                RATE_LIMIT_MAX_BACKOFF_SECONDS,
+            )
+            delay = max(exponential, retry_after)
+            # 少量随机抖动，避免固定间隔再次集中请求；Retry-After 始终作为最短等待时间。
+            jitter = random.uniform(0, min(10, exponential * 0.1))
+            delay = max(retry_after, delay + jitter)
+            print(f"检测到微信读书限流，将等待 {delay:.0f} 秒后重试。")
+        else:
+            delay = min(
+                TRANSIENT_INITIAL_BACKOFF_SECONDS * (2 ** (attempt - 1)),
+                TRANSIENT_MAX_BACKOFF_SECONDS,
+            )
+            delay += random.uniform(0, min(5, delay * 0.1))
+            print(f"暂时性请求错误，将等待 {delay:.0f} 秒后重试。")
+        time.sleep(delay)
+
+    raise RuntimeError(
+        f"调用 {api_name} 连续 {GATEWAY_MAX_ATTEMPTS} 次失败，已放弃：{last_error}")
 
 
 def get_notebooklist(api_key):

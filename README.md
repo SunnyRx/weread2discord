@@ -20,6 +20,12 @@ A small, dependency-light way to keep what you read coming back to you.
 - **License:** MIT
 - **Setup:** 4 steps, no programming required (see below)
 
+## Rate limits and retries
+
+WeRead's [API agreement](https://weread.qq.com/policy?type=api_agreement) allows it to limit request frequency and concurrency, and to adjust those limits dynamically; it does not publish a fixed request-per-minute number. This client spaces WeRead API calls by 3 seconds by default. When WeRead reports a rate limit (including error code `-2014`), it waits 1, 2, 4, then 8 minutes between retries, with a small random delay, for up to 5 attempts. A server-provided `Retry-After` value is honored when longer. These defaults can be tuned with `WEREAD_REQUEST_INTERVAL_SECONDS`, `WEREAD_MAX_ATTEMPTS`, `WEREAD_RATE_LIMIT_BACKOFF_SECONDS`, and `WEREAD_RATE_LIMIT_MAX_BACKOFF_SECONDS`.
+
+Network errors, malformed HTTP 200 responses, and all HTTP 5xx responses (500–599) use a shorter transient backoff: 5, 10, 20, then 40 seconds by default, with jitter and a 60-second cap. Other non-retryable responses fail fast.
+
 ## Preview
 
 ![Demo](demo.jpg)
@@ -58,6 +64,10 @@ from the **Actions** tab.
 代码改自 [https://github.com/malinkang/weread2notion](https://github.com/malinkang/weread2notion)
 
 ## 使用
+
+微信读书的 [API 使用协议](https://weread.qq.com/policy?type=api_agreement) 允许平台限制调用频率和并发量，并可动态调整；协议没有公开固定的“每分钟多少次”数字。本程序默认每次微信读书 API 请求间隔 3 秒；识别到限流（包括错误码 `-2014`）后，按 1、2、4、8 分钟递增等待再试，并加入少量随机延迟，最多请求 5 次。若服务端提供更长的 `Retry-After`，会按其要求等待。可通过 `WEREAD_REQUEST_INTERVAL_SECONDS`、`WEREAD_MAX_ATTEMPTS`、`WEREAD_RATE_LIMIT_BACKOFF_SECONDS` 和 `WEREAD_RATE_LIMIT_MAX_BACKOFF_SECONDS` 调整这些默认值。
+
+网络错误、格式错误的 HTTP 200 响应以及所有 HTTP 5xx 响应（500–599）使用较短的暂时性退避：默认等待 5、10、20、40 秒，加入随机抖动且最长 60 秒；其他不可重试的响应会直接失败。
 
 1. Fork 这个工程
 2. 获取微信读书的 API Key
