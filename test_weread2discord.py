@@ -86,6 +86,26 @@ class CallGatewayRetryTests(unittest.TestCase):
         self.assertEqual(post.call_count, 2)
         sleep.assert_called_once_with(5.0)
 
+    def test_rate_limit_terms_in_normal_book_and_highlight_content_are_not_throttled(self):
+        payload = {
+            "books": [{"title": "API rate limit"}],
+            "updated": [{"markText": "频率限制"}],
+        }
+        success = self.response(
+            200,
+            payload,
+            text='{"books":[{"title":"API rate limit"}],'
+                 '"updated":[{"markText":"频率限制"}]}',
+        )
+
+        with patch.object(
+                weread2discord.requests, "post", return_value=success
+        ), patch.object(weread2discord.time, "sleep") as sleep:
+            result = weread2discord.call_gateway("test-key", "/user/notebooks")
+
+        self.assertEqual(result, payload)
+        sleep.assert_not_called()
+
     def test_retry_after_header_is_honored(self):
         limited = self.response(
             429,

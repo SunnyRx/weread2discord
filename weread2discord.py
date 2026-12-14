@@ -48,16 +48,32 @@ def _is_rate_limited(status_code, data, response_text=""):
     """识别 HTTP 429 及微信读书网关的 -2014 限流错误。"""
     if status_code == 429:
         return True
-    if str(data.get("errcode", "")) == "-2014":
-        return True
-    message = " ".join((
-        str(data.get("errmsg", "")),
-        str(data.get("message", "")),
-        response_text,
-    )).lower()
-    return any(marker in message for marker in (
+    markers = (
         "请求频率超限", "频率超限", "频率限制", "请求过于频繁",
-        "rate limit", "too many requests"))
+        "rate limit", "too many requests")
+
+    if isinstance(data, dict):
+        if str(data.get("errcode", "")) == "-2014":
+            return True
+        error_messages = [
+            data.get("errmsg"), data.get("error_message"), data.get("message")]
+        error = data.get("error")
+        if isinstance(error, str):
+            error_messages.append(error)
+        elif isinstance(error, dict):
+            error_messages.append(error.get("message"))
+        return any(
+            isinstance(message, str)
+            and any(marker in message.lower() for marker in markers)
+            for message in error_messages
+        )
+
+    # JSON 已成功解析时不扫描整个正文，避免书名/划线里的关键词被误判。
+    # data=None 表示 JSON 解析失败；此时才允许对网关返回的纯文本做关键词匹配。
+    if data is None:
+        text = response_text.lower()
+        return any(marker in text for marker in markers)
+    return False
 
 
 def _retry_after_seconds(response):
@@ -100,8 +116,7 @@ def call_gateway(api_key, api_name, **params):
             except ValueError:
                 data = None
 
-            response_data = data if isinstance(data, dict) else {}
-            rate_limited = _is_rate_limited(r.status_code, response_data, r.text)
+            rate_limited = _is_rate_limited(r.status_code, data, r.text)
             if rate_limited:
                 # 先按错误内容判断限流，即使网关以 HTTP 200 或非 JSON 返回提示。
                 last_error = f"HTTP {r.status_code}：{r.text[:200]}"
