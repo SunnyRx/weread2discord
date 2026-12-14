@@ -56,7 +56,8 @@ def _is_rate_limited(status_code, data, response_text=""):
         response_text,
     )).lower()
     return any(marker in message for marker in (
-        "请求频率超限", "频率限制", "请求过于频繁", "rate limit", "too many requests"))
+        "请求频率超限", "频率超限", "频率限制", "请求过于频繁",
+        "rate limit", "too many requests"))
 
 
 def _retry_after_seconds(response):
@@ -97,26 +98,48 @@ def call_gateway(api_key, api_name, **params):
             try:
                 data = r.json()
             except ValueError:
-                data = {}
+                data = None
 
-            if r.ok:
-                if data.get("upgrade_info"):
+            response_data = data if isinstance(data, dict) else {}
+            rate_limited = _is_rate_limited(r.status_code, response_data, r.text)
+            if rate_limited:
+                # 先按错误内容判断限流，即使网关以 HTTP 200 或非 JSON 返回提示。
+                last_error = f"HTTP {r.status_code}：{r.text[:200]}"
+                retryable = True
+                retry_after = _retry_after_seconds(r)
+            elif r.ok:
+                has_payload = isinstance(data, dict) and any(
+                    key not in {"message", "errmsg"} for key in data)
+                if not isinstance(data, dict) or not data or (
+                        "errcode" not in data and not has_payload):
+                    last_error = (
+                        f"HTTP {r.status_code}：响应不是有效的 API JSON 对象 "
+                        f"（{r.text[:200]}）")
+                    # 例如代理/网关偶发返回 HTML；按暂时性错误退避，不误报成功。
+                    retryable = True
+                    retry_after = 0
+                elif data.get("upgrade_info"):
                     raise RuntimeError(
                         f"微信读书 skill 需要升级：{data['upgrade_info']}")
                 # 成功响应可能不带 errcode 字段（数据平铺在顶层），缺省按 0 处理
-                if data.get("errcode", 0) == 0:
+                elif data.get("errcode", 0) == 0:
                     return data
-                last_error = (
-                    f"errcode {data.get('errcode')}："
-                    f"{data.get('errmsg') or str(data)[:200]}")
+                else:
+                    last_error = (
+                        f"errcode {data.get('errcode')}："
+                        f"{data.get('errmsg') or str(data)[:200]}")
+                    retryable = False
+                    retry_after = 0
             else:
                 last_error = f"HTTP {r.status_code}：{r.text[:200]}"
+                # 重试网络超时类客户端错误及所有 5xx；其他状态码快速失败。
+                retryable = (
+                    r.status_code in (408, 425)
+                    or 500 <= r.status_code < 600)
+                retry_after = 0
 
-            rate_limited = _is_rate_limited(r.status_code, data, r.text)
-            retryable_status = r.status_code in (408, 425, 429, 500, 502, 503, 504)
-            if not (rate_limited or retryable_status):
+            if not retryable:
                 raise RuntimeError(f"调用 {api_name} 失败，不重试：{last_error}")
-            retry_after = _retry_after_seconds(r) if rate_limited else 0
         except requests.RequestException as err:
             last_error = str(err)
             rate_limited = False
