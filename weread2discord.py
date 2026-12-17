@@ -12,7 +12,7 @@ GATEWAY_URL = "https://i.weread.qq.com/api/agent/gateway"
 # 官方升级包（upgrade_info.upgrade_url）里的最新版若不是这个值，网关会返回
 # upgrade_info 并拒绝请求，需要同步更新此处。
 # 可用环境变量 WEREAD_SKILL_VERSION 覆盖，便于不改代码先跟进新版。
-SKILL_VERSION = os.environ.get("WEREAD_SKILL_VERSION", "1.0.6")
+SKILL_VERSION = os.environ.get("WEREAD_SKILL_VERSION", "1.0.7")
 
 # 微信读书没有公布固定请求频率；使用保守的顺序调用间隔，并支持环境变量调节。
 GATEWAY_REQUEST_INTERVAL_SECONDS = float(
